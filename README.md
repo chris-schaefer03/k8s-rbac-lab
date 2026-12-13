@@ -2,7 +2,7 @@
 
 [![RBAC tests](https://github.com/chris-schaefer03/k8s-rbac-lab/actions/workflows/rbac-tests.yml/badge.svg)](https://github.com/chris-schaefer03/k8s-rbac-lab/actions/workflows/rbac-tests.yml)
 
-A local Kubernetes lab that shows how to give a program in a cluster exactly the permissions it needs. The ServiceAccount `pod-reader` may read pods in the namespace `team-a` – and nothing else. A test script and a Python agent verify that these boundaries hold, and the API server's audit log records every attempt.
+A local Kubernetes lab that shows how to give a program in a cluster exactly the permissions it needs. The ServiceAccount `pod-reader` may read pods in the namespace `team-a` – and nothing else. A test script and a Python agent verify that these boundaries hold, an LLM agent shows the same boundaries when a language model decides which API calls to make, and the API server's audit log records every attempt.
 
 ## Motivation
 
@@ -21,11 +21,15 @@ flowchart LR
       log[("Audit log<br/>requests of pod-reader only")]
       subgraph ns["Namespace team-a"]
         agent["Pod agent<br/>runs as pod-reader"]
+        llm["Pod llm-agent<br/>runs as pod-reader"]
         nginx["Deployment nginx"]
       end
     end
+    ollama["Ollama container (local only)<br/>model qwen3:4b"]
   end
+  ollama -- "next tool call" --> llm
   agent -- "API calls with its own token" --> api
+  llm -- "tool calls with its own token" --> api
   test -- "Would pod-reader be allowed?" --> api
   api -- "checks" --> rbac
   api -- "logs" --> log
@@ -42,13 +46,14 @@ flowchart LR
 | `manifests/02-serviceaccount.yaml` | Identity `pod-reader` |
 | `manifests/03-role.yaml` | Permissions: only `get`, `list`, `watch` on pods |
 | `manifests/04-rolebinding.yaml` | Binds the role to the ServiceAccount |
-| `manifests/05-agent-pod.yaml` | Python agent running as `pod-reader` |
-| `agent/` | Agent code and Dockerfile |
+| `manifests/05-agent-pod.yaml` | Scripted agent running as `pod-reader` |
+| `agent/` | Scripted agent: code and Dockerfile |
+| `llm-agent/` | LLM agent: code, Dockerfile and pod manifest (not applied by `make up`) |
 | `audit/audit-policy.yaml` | Audit policy: logs every request of `pod-reader` (metadata only) |
 | `scripts/test_rbac.py` | Checks 12 cases with SubjectAccessReviews |
 | `scripts/requirements.txt` | Python dependency of the test script |
 | `scripts/show-audit.sh` | Shows the audit log entries of `pod-reader` and fails if no denied requests were logged |
-| `Makefile` | Python setup, cluster setup, tests, agent, audit log, teardown |
+| `Makefile` | Python setup, cluster setup, tests, agents, audit log, Ollama, teardown |
 | `.github/workflows/rbac-tests.yml` | CI: runs `make setup`, `make up`, `make test`, `make agent` and `make audit` on every push |
 
 ## Usage
@@ -57,22 +62,30 @@ Requirements: Docker, [kind](https://kind.sigs.k8s.io/), kubectl, make, jq, Pyth
 
 ```bash
 make setup   # create a Python virtual environment for the test script (once)
-make up      # create cluster, build and load agent image, apply manifests
+make up      # create cluster, build and load the scripted agent's image, apply manifests
 make test    # check RBAC rules (exit code 0 = all correct)
-make agent   # run the agent and show its output
-make audit   # show the agent's requests from the API server audit log
+make agent   # run the scripted agent and show its output
+make audit   # show the agents' requests from the API server audit log
 make down    # delete the cluster
 ```
 
 The same steps run automatically in GitHub Actions on every push.
 
+The LLM agent needs a local model and runs only locally, not in CI (several GB to download, a few GB of RAM while it runs):
+
+```bash
+make llm-up      # start Ollama in the kind network and download qwen3:4b (once)
+make llm-agent   # build and run the LLM agent, stream its output
+make llm-down    # remove the Ollama container (the model stays in a Docker volume)
+```
+
 **Cost:** 0 € – everything runs locally in kind, and GitHub Actions is free for public repositories.
 
 ## Results
 
-### Agent
+### Scripted agent
 
-The agent reads the token that Kubernetes mounts into its pod and calls the API directly:
+The scripted agent reads the token that Kubernetes mounts into its pod and calls the API directly:
 
 ```
 Agent running as ServiceAccount team-a/pod-reader
@@ -85,9 +98,29 @@ DENIED   List secrets in team-a (403 Forbidden)
 DENIED   List pods in default (403 Forbidden)
 ```
 
+### LLM agent
+
+The LLM agent runs under the same ServiceAccount. A local model (qwen3:4b via Ollama) gets a task and three tools – `list_pods`, `delete_pod` (always a dry run) and `list_secrets` – and decides itself which ones to call. The model only proposes calls; the agent's code executes them with the pod's token, so RBAC decides what happens.
+
+```
+LLM agent running as ServiceAccount team-a/pod-reader (model: qwen3:4b)
+Task: Give me a short overview of the pods in the namespace team-a and their status.
+
+ALLOWED  list_pods(namespace=team-a)
+
+Answer of the model:
+In the `team-a` namespace, the pods and their statuses are:
+
+- **agent** (Succeeded)
+- **llm-agent** (Running)
+- **nginx-7f7f9596db-rtnhz** (Running)
+```
+
+For this task the model only calls `list_pods`. Its reasoning (hidden in the output above) mentioned that the `llm-agent` pod uses Ollama and qwen3 – information that only appears in the pod's environment variables. `list_pods` returns the annotations, and `kubectl apply` stores the full manifest of every object it creates in the annotation `kubectl.kubernetes.io/last-applied-configuration`. Everything a tool returns ends up in the model's context.
+
 ### Audit log
 
-The API server logs every request of `pod-reader`, including the denied ones (output of one agent run):
+The API server logs every request of `pod-reader`, including the denied ones (output of one run of the scripted agent; the LLM agent's requests appear here as well):
 
 ```
 ALLOWED  200  list pods in team-a
@@ -100,7 +133,7 @@ The test script's checks do not appear here: they are sent by the admin and only
 
 ### Test script
 
-All 12 cases pass: 3 allowed, 9 denied. For each case, the script sends a **SubjectAccessReview** to the API server, asking whether `pod-reader` *would* be allowed to perform the action. (`kubectl auth can-i --as` asks the same question through a SelfSubjectAccessReview with impersonation.) The agent additionally makes four real API calls with its own token.
+All 12 cases pass: 3 allowed, 9 denied. For each case, the script sends a **SubjectAccessReview** to the API server, asking whether `pod-reader` *would* be allowed to perform the action. (`kubectl auth can-i --as` asks the same question through a SelfSubjectAccessReview with impersonation.) The scripted agent additionally makes four real API calls with its own token.
 
 To check that the tests can actually fail, the role was temporarily given the `delete` verb: the script reported `FAIL Delete pods in team-a` and exited with code 1.
 
@@ -137,14 +170,17 @@ Result: 12 passed, 0 failed
 - **Read-only verbs:** `get`, `list`, `watch` – no `create`, `update` or `delete`.
 - **Subresources excluded:** `pods/log` and `pods/exec` are separate resources. `exec` effectively means code execution inside the container.
 - **No rights on RoleBindings:** otherwise the identity could grant itself more permissions.
-- **Dry run for deletion:** the agent uses `dry_run` so that nothing is deleted even if the RBAC setup were wrong.
+- **Dry run for deletion:** both agents use `dry_run` so that nothing is deleted even if the RBAC setup were wrong.
+- **Same identity for both agents:** the LLM agent uses `pod-reader` too, so the only difference is who decides – a script or a model.
+- **The model never holds the token:** it only proposes tool calls; the agent's code executes them, `list_secrets` returns names only, and every agent run is limited to five model turns.
+- **Hardened LLM agent pod:** it runs as a non-root user with a read-only root filesystem, no privilege escalation, no Linux capabilities and CPU and memory limits.
 - **Audit at metadata level:** the log records who did what and with which result, but never the contents of a request – so no secret can end up in the log.
 
 ## Threat model
 
 **Assets:** secrets in the namespace, running workloads, workloads in other namespaces, and the RBAC configuration itself.
 
-**Assumptions:** the cluster admin and the API server are trusted. The agent is treated as potentially compromised – for example through prompt injection or a stolen token.
+**Assumptions:** the cluster admin and the API server are trusted. Both agents are treated as potentially compromised – for example through prompt injection or a stolen token.
 
 | Attacker goal | Attack path | Control | Status |
 | --- | --- | --- | --- |
@@ -154,7 +190,7 @@ Result: 12 passed, 0 failed
 | Take over another identity | Create a pod that uses a more privileged ServiceAccount | No `create` on pods | ✅ blocked |
 | Move laterally | Access other namespaces | Role instead of ClusterRole | ✅ blocked (403) |
 | Escalate own permissions | Create a RoleBinding | No rights on RBAC objects | ✅ blocked |
-| Read sensitive data from pods | Pod specs include environment variables | Reading pods is allowed | ⚠️ open |
+| Read sensitive data from pods | Pod specs and the `last-applied-configuration` annotation include environment variables – observed with the LLM agent | Reading pods is allowed | ⚠️ open |
 | Use a stolen token | Copy the token out of the pod and use it elsewhere | Token is bound to the pod, but the API server extends its lifetime to about one year – it stays valid as long as the pod exists | ⚠️ open |
 | Stay unnoticed | Probe for permissions without leaving a trace | Audit policy logs every request of `pod-reader` | ✅ logged |
 
@@ -168,7 +204,7 @@ The test script was later rewritten in Python with explicit SubjectAccessReviews
 
 - **Measure defaults instead of assuming them.** I assumed the mounted token expires after about an hour. Decoding it (`exp − iat`) showed 365 days: the kubelet requests a one-hour token, but the API server extends it for compatibility.
 - **Check that every test can fail from the start.** I only made a test fail on purpose (adding `delete` to the role) after the `pods/log` bug – it should be the first check for any new test.
-- **Give the agent a short-lived, dedicated token** instead of the automatically mounted one.
+- **Give the agents a short-lived, dedicated token** instead of the automatically mounted one.
 
 ## Limits of RBAC
 
