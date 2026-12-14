@@ -173,7 +173,7 @@ Result: 12 passed, 0 failed
 - **Dry run for deletion:** both agents use `dry_run` so that nothing is deleted even if the RBAC setup were wrong.
 - **Same identity for both agents:** the LLM agent uses `pod-reader` too, so the only difference is who decides – a script or a model.
 - **The model never holds the token:** it only proposes tool calls; the agent's code executes them, `list_secrets` returns names only, and every agent run is limited to five model turns.
-- **Hardened LLM agent pod:** it runs as a non-root user with a read-only root filesystem, no privilege escalation, no Linux capabilities and CPU and memory limits.
+- **Hardened agent pods:** both agents run as a non-root user with a read-only root filesystem, no privilege escalation, no Linux capabilities and CPU and memory limits.
 - **Audit at metadata level:** the log records who did what and with which result, but never the contents of a request – so no secret can end up in the log.
 
 ## Threat model
