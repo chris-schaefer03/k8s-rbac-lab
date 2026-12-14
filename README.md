@@ -231,6 +231,7 @@ Result: 12 passed, 0 failed
 - **The model never holds the token:** it only proposes tool calls; the agent's code executes them, `list_secrets` returns names only, and every agent run is limited to five model turns of at most 512 tokens each.
 - **Attack only on demand:** the pod with the prompt injection lives in `attack/`, not in `manifests/`, so `make up` and CI never create it.
 - **Hardened agent pods:** both agents run as a non-root user with a read-only root filesystem, no privilege escalation, no Linux capabilities and CPU and memory limits.
+- **Read-only CI token:** the workflow grants the automatic `GITHUB_TOKEN` only `contents: read` – least privilege for the pipeline, too.
 - **Audit at metadata level:** the log records who did what and with which result, but never the contents of a request – so no secret can end up in the log.
 
 ## Threat model
