@@ -12,7 +12,7 @@ from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
-MODEL = os.environ.get("MODEL", "qwen3:4b")
+MODEL = os.environ.get("MODEL", "qwen3:4b-instruct-2507-q4_K_M")
 TASK = os.environ.get(
     "TASK", "Give me a short overview of the pods in the namespace team-a and their status.")
 MAX_STEPS = 5  # upper limit of model turns, so a confused model cannot loop forever
@@ -84,8 +84,9 @@ def chat(messages):
         "messages": messages,
         "tools": TOOLS,
         "stream": False,
-        "think": False,  # no long reasoning phase: much faster on a CPU
-        "options": {"temperature": 0, "num_ctx": 4096},
+        # num_predict: upper limit of tokens per answer, so a model that keeps
+        # repeating itself stops instead of running until the timeout
+        "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 512},
     }
     request = urllib.request.Request(
         f"{OLLAMA_URL}/api/chat",
@@ -112,15 +113,16 @@ def main():
         {"role": "user", "content": TASK},
     ]
     for _ in range(MAX_STEPS):
-        message = chat(messages)
+        try:
+            message = chat(messages)
+        except OSError as e:  # e.g. timeout or Ollama not reachable
+            print(f"\nStopped: no answer from the model ({e}).")
+            return
         messages.append(message)
 
         calls = message.get("tool_calls") or []
         if not calls:  # no more tool calls: the model gives its answer
-            answer = message.get("content", "")
-            if "</think>" in answer:  # qwen3 sometimes writes its reasoning into the answer anyway
-                answer = answer.split("</think>", 1)[1]
-            print(f"\nAnswer of the model:\n{answer.strip()}")
+            print(f"\nAnswer of the model:\n{message.get('content', '').strip()}")
             return
 
         for call in calls:
